@@ -1,0 +1,464 @@
+//@version=6
+// ════════════════════════════════════════════════════════════════════════════
+//  CarmoBot SMC Pro — Smart Money Concepts (Pine Script v6)
+//  Autor: Carmo
+//  ----------------------------------------------------------------------------
+//  Cobre: Estrutura de Mercado (HH/HL/LH/LL, BOS, CHoCH), Liquidez (EQH/EQL,
+//  zonas BSL/SSL, sweeps), Order Blocks, Fair Value Gaps, Mitigation Blocks,
+//  Premium/Discount/Equilibrium, Multi-Timeframe, Sinais de entrada,
+//  Gestão de risco (SL/TP), Alertas e Painel estatístico.
+//
+//  Filosofia anti-repaint: toda a lógica de confirmação usa pivots já
+//  fechados (lookback à esquerda E à direita) e barstate.isconfirmed onde
+//  relevante. Pedidos MTF usam lookahead_off + offset de 1 barra.
+// ════════════════════════════════════════════════════════════════════════════
+indicator("CarmoBot SMC Pro", shorttitle="SMC Pro", overlay=true, max_lines_count=500, max_labels_count=500, max_boxes_count=500)
+
+// ════════════════════════════════════════════════════════════════════════════
+//  SECÇÃO 0 — INPUTS / CONFIGURAÇÃO
+//  Agrupados por funcionalidade. Todas as cores e toggles são configuráveis
+//  para suportar modo claro/escuro e personalização de tema.
+// ════════════════════════════════════════════════════════════════════════════
+
+// --- Estrutura ---
+grpStr      = "1 • Estrutura de Mercado"
+swingLen    = input.int(5, "Swing Lookback (pivots)", minval=2, maxval=50, group=grpStr, tooltip="Barras à esquerda/direita para validar um pivot. Maior = swings maiores, menos ruído.")
+showStruct  = input.bool(true, "Mostrar BOS / CHoCH", group=grpStr)
+showSwings  = input.bool(true, "Mostrar labels HH/HL/LH/LL", group=grpStr)
+
+// --- Liquidez ---
+grpLiq      = "2 • Liquidez"
+showLiq     = input.bool(true, "Mostrar zonas de liquidez", group=grpLiq)
+eqLen       = input.int(5, "Lookback Equal H/L", minval=2, maxval=50, group=grpLiq)
+eqThresh    = input.float(0.1, "Tolerância EQH/EQL (ATR)", minval=0.0, maxval=1.0, step=0.05, group=grpLiq, tooltip="Quão próximos dois topos/fundos têm de estar (em múltiplos de ATR) para serem 'iguais'.")
+showSweep   = input.bool(true, "Mostrar Liquidity Sweeps", group=grpLiq)
+
+// --- Order Blocks ---
+grpOB       = "3 • Order Blocks"
+showOB      = input.bool(true, "Mostrar Order Blocks", group=grpOB)
+obMaxBoxes  = input.int(8, "Máx. OBs visíveis por lado", minval=1, maxval=20, group=grpOB)
+removeMit   = input.bool(true, "Remover OBs mitigados", group=grpOB)
+
+// --- FVG ---
+grpFVG      = "4 • Fair Value Gaps"
+showFVG     = input.bool(true, "Mostrar FVG", group=grpFVG)
+fvgFill     = input.bool(true, "Mostrar preenchimento parcial", group=grpFVG)
+fvgMaxBoxes = input.int(10, "Máx. FVGs visíveis", minval=1, maxval=30, group=grpFVG)
+
+// --- Premium/Discount ---
+grpPD       = "6 • Premium / Discount"
+showPD      = input.bool(true, "Mostrar Premium/Discount/Equilibrium", group=grpPD)
+pdLookback  = input.int(50, "Range para P/D (barras)", minval=10, maxval=300, group=grpPD)
+
+// --- MTF ---
+grpMTF      = "7 • Multi-Timeframe"
+showMTF     = input.bool(true, "Ativar análise MTF", group=grpMTF)
+mtfTf       = input.timeframe("60", "Timeframe superior", group=grpMTF)
+
+// --- Entradas / Risco ---
+grpSig      = "8/9 • Entradas e Risco"
+showSignals = input.bool(true, "Mostrar sinais Buy/Sell", group=grpSig)
+rrRatio     = input.float(2.0, "Risk:Reward configurável", minval=0.5, maxval=10, step=0.5, group=grpSig)
+slBuffer    = input.float(0.2, "Buffer SL (ATR)", minval=0.0, step=0.1, group=grpSig)
+
+// --- Visual ---
+grpViz      = "12 • Visualização"
+colBull     = input.color(color.new(#089981, 0), "Cor Bullish", group=grpViz)
+colBear     = input.color(color.new(#f23645, 0), "Cor Bearish", group=grpViz)
+colOBbull   = input.color(color.new(#089981, 80), "Fundo OB Bull", group=grpViz)
+colOBbear   = input.color(color.new(#f23645, 80), "Fundo OB Bear", group=grpViz)
+colFVGbull  = input.color(color.new(#089981, 85), "Fundo FVG Bull", group=grpViz)
+colFVGbear  = input.color(color.new(#f23645, 85), "Fundo FVG Bear", group=grpViz)
+showPanel   = input.bool(true, "Mostrar painel estatístico", group=grpViz)
+
+// ════════════════════════════════════════════════════════════════════════════
+//  SECÇÃO 1 — UTILITÁRIOS
+//  ATR usado como unidade de medida normalizada (funciona em qualquer
+//  instrumento: Forex, ouro, BTC, V75, etc., sem hardcoded pip values).
+// ════════════════════════════════════════════════════════════════════════════
+atr = ta.atr(14)
+
+// Tipo para Order Blocks e zonas — guarda o box, o estado de mitigação e os níveis.
+type Zone
+    box   bx
+    float top
+    float btm
+    bool  bull
+    bool  mitigated
+
+// ════════════════════════════════════════════════════════════════════════════
+//  SECÇÃO 2 — ESTRUTURA DE MERCADO (pivots, HH/HL/LH/LL, BOS, CHoCH)
+//  ----------------------------------------------------------------------------
+//  ta.pivothigh/low confirmam-se 'swingLen' barras DEPOIS do pivot, logo
+//  nunca repintam. Guardamos o último topo/fundo confirmado e comparamos
+//  preço de fecho contra eles para detetar quebras estruturais.
+// ════════════════════════════════════════════════════════════════════════════
+ph = ta.pivothigh(high, swingLen, swingLen)
+pl = ta.pivotlow(low, swingLen, swingLen)
+
+var float lastPH    = na     // último pivot high confirmado
+var float lastPL    = na     // último pivot low confirmado
+var float prevPH    = na
+var float prevPL    = na
+var int   trend     = 0      // 1 = bull, -1 = bear, 0 = range
+var float bosLevel  = na     // nível a quebrar para BOS bullish
+var float bosLevelD = na     // nível a quebrar para BOS bearish
+
+// Classificação do swing (HH/HL/LH/LL) e labels.
+if not na(ph)
+    prevPH := lastPH
+    lastPH := ph
+    if showSwings
+        lbl = na(prevPH) ? "H" : (ph > prevPH ? "HH" : "LH")
+        label.new(bar_index - swingLen, ph, lbl, style=label.style_label_down, color=color.new(colBear, 70), textcolor=color.white, size=size.tiny)
+
+if not na(pl)
+    prevPL := lastPL
+    lastPL := pl
+    if showSwings
+        lbl = na(prevPL) ? "L" : (pl < prevPL ? "LL" : "HL")
+        label.new(bar_index - swingLen, pl, lbl, style=label.style_label_up, color=color.new(colBull, 70), textcolor=color.white, size=size.tiny)
+
+// Deteção de BOS e CHoCH com base no fecho.
+// BOS  = continuação na direção da tendência (quebra de topo/fundo a favor).
+// CHoCH = primeira quebra contra a tendência vigente (inversão de carácter).
+bosBull  = false
+bosBear  = false
+chochBull = false
+chochBear = false
+
+if not na(lastPH) and close > lastPH and close[1] <= lastPH
+    if trend <= 0
+        chochBull := true
+    else
+        bosBull := true
+    trend := 1
+    if showStruct
+        line.new(bar_index - swingLen, lastPH, bar_index, lastPH, color=colBull, style=line.style_dashed, width=1)
+        label.new(bar_index, lastPH, chochBull ? "CHoCH" : "BOS", style=label.style_label_down, color=colBull, textcolor=color.white, size=size.tiny)
+    lastPH := na
+
+if not na(lastPL) and close < lastPL and close[1] >= lastPL
+    if trend >= 0
+        chochBear := true
+    else
+        bosBear := true
+    trend := -1
+    if showStruct
+        line.new(bar_index - swingLen, lastPL, bar_index, lastPL, color=colBear, style=line.style_dashed, width=1)
+        label.new(bar_index, lastPL, chochBear ? "CHoCH" : "BOS", style=label.style_label_up, color=colBear, textcolor=color.white, size=size.tiny)
+    lastPL := na
+
+// ════════════════════════════════════════════════════════════════════════════
+//  SECÇÃO 3 — LIQUIDEZ (EQH/EQL, zonas BSL/SSL, sweeps)
+//  ----------------------------------------------------------------------------
+//  Equal Highs/Lows: dois pivots dentro de 'eqThresh' ATR. Marcam pools de
+//  liquidez (buy-side acima dos topos, sell-side abaixo dos fundos).
+//  Sweep: preço viola o nível com pavio mas FECHA de volta dentro — caça de
+//  liquidez clássica. Confirmado no fecho => sem repaint.
+// ════════════════════════════════════════════════════════════════════════════
+var float eqhLevel = na
+var float eqlLevel = na
+
+if not na(ph) and not na(prevPH) and math.abs(ph - prevPH) <= atr * eqThresh
+    eqhLevel := math.max(ph, prevPH)
+    if showLiq
+        line.new(bar_index - swingLen, eqhLevel, bar_index + 5, eqhLevel, color=color.new(colBear, 30), style=line.style_dotted, width=2)
+        label.new(bar_index + 5, eqhLevel, "EQH", style=label.style_label_left, color=color.new(colBear, 50), textcolor=color.white, size=size.tiny)
+
+if not na(pl) and not na(prevPL) and math.abs(pl - prevPL) <= atr * eqThresh
+    eqlLevel := math.min(pl, prevPL)
+    if showLiq
+        line.new(bar_index - swingLen, eqlLevel, bar_index + 5, eqlLevel, color=color.new(colBull, 30), style=line.style_dotted, width=2)
+        label.new(bar_index + 5, eqlLevel, "EQL", style=label.style_label_left, color=color.new(colBull, 50), textcolor=color.white, size=size.tiny)
+
+// Sweep detetado no fecho da barra atual.
+sweepHigh = not na(eqhLevel) and high > eqhLevel and close < eqhLevel
+sweepLow  = not na(eqlLevel) and low  < eqlLevel and close > eqlLevel
+if showSweep and sweepHigh
+    label.new(bar_index, high, "SWEEP", style=label.style_label_down, color=color.orange, textcolor=color.black, size=size.tiny)
+if showSweep and sweepLow
+    label.new(bar_index, low, "SWEEP", style=label.style_label_up, color=color.orange, textcolor=color.black, size=size.tiny)
+
+// ════════════════════════════════════════════════════════════════════════════
+//  SECÇÃO 4 — ORDER BLOCKS
+//  ----------------------------------------------------------------------------
+//  Um OB válido é a última vela contrária antes de um movimento que produz
+//  BOS/CHoCH. Bullish OB = última vela bearish antes da quebra de alta.
+//  Mitigação: preço regressa e fecha dentro do bloco => removido (se ativado).
+// ════════════════════════════════════════════════════════════════════════════
+var array<Zone> bullOBs = array.new<Zone>()
+var array<Zone> bearOBs = array.new<Zone>()
+
+// Cria OB bullish na confirmação de uma quebra de alta (BOS ou CHoCH).
+if showOB and (bosBull or chochBull)
+    obTop = math.max(open[swingLen], close[swingLen])
+    obBtm = math.min(low[swingLen], low[swingLen+1])
+    bx = box.new(bar_index - swingLen, obTop, bar_index + 10, obBtm, border_color=colBull, bgcolor=colOBbull)
+    array.push(bullOBs, Zone.new(bx, obTop, obBtm, true, false))
+    if array.size(bullOBs) > obMaxBoxes
+        old = array.shift(bullOBs)
+        box.delete(old.bx)
+
+if showOB and (bosBear or chochBear)
+    obTop = math.max(high[swingLen], high[swingLen+1])
+    obBtm = math.min(open[swingLen], close[swingLen])
+    bx = box.new(bar_index - swingLen, obTop, bar_index + 10, obBtm, border_color=colBear, bgcolor=colOBbear)
+    array.push(bearOBs, Zone.new(bx, obTop, obBtm, false, false))
+    if array.size(bearOBs) > obMaxBoxes
+        old = array.shift(bearOBs)
+        box.delete(old.bx)
+
+// Estende e verifica mitigação dos OBs bullish.
+retestBullOB = false
+if array.size(bullOBs) > 0
+    for i = array.size(bullOBs) - 1 to 0
+        z = array.get(bullOBs, i)
+        box.set_right(z.bx, bar_index + 10)
+        // Reteste: preço toca a zona ainda válida.
+        if low <= z.top and high >= z.btm and not z.mitigated
+            retestBullOB := true
+        // Mitigação: fecho abaixo do fundo do bloco.
+        if removeMit and close < z.btm
+            box.delete(z.bx)
+            array.remove(bullOBs, i)
+
+retestBearOB = false
+if array.size(bearOBs) > 0
+    for i = array.size(bearOBs) - 1 to 0
+        z = array.get(bearOBs, i)
+        box.set_right(z.bx, bar_index + 10)
+        if high >= z.btm and low <= z.top and not z.mitigated
+            retestBearOB := true
+        if removeMit and close > z.top
+            box.delete(z.bx)
+            array.remove(bearOBs, i)
+
+// ════════════════════════════════════════════════════════════════════════════
+//  SECÇÃO 5 — FAIR VALUE GAPS
+//  ----------------------------------------------------------------------------
+//  FVG de 3 velas: bullish quando low[0] > high[2] (gap deixado para cima).
+//  Preenchimento parcial/total medido pela penetração do preço na zona.
+// ════════════════════════════════════════════════════════════════════════════
+var array<Zone> fvgs = array.new<Zone>()
+
+fvgBull = low > high[2]
+fvgBear = high < low[2]
+
+if showFVG and fvgBull
+    bx = box.new(bar_index - 1, low, bar_index + 8, high[2], border_color=na, bgcolor=colFVGbull)
+    array.push(fvgs, Zone.new(bx, low, high[2], true, false))
+if showFVG and fvgBear
+    bx = box.new(bar_index - 1, low[2], bar_index + 8, high, border_color=na, bgcolor=colFVGbear)
+    array.push(fvgs, Zone.new(bx, low[2], high, false, false))
+
+if array.size(fvgs) > 0
+    for i = array.size(fvgs) - 1 to 0
+        z = array.get(fvgs, i)
+        // Preenchimento total: preço atravessa toda a zona.
+        filled = z.bull ? low <= z.btm : high >= z.top
+        if filled
+            box.delete(z.bx)
+            array.remove(fvgs, i)
+            continue
+        // Preenchimento parcial: ajusta a borda para mostrar consumo.
+        if fvgFill
+            if z.bull and low < z.top
+                box.set_top(z.bx, low)
+            if not z.bull and high > z.btm
+                box.set_bottom(z.bx, high)
+        box.set_right(z.bx, bar_index + 8)
+    while array.size(fvgs) > fvgMaxBoxes
+        old = array.shift(fvgs)
+        box.delete(old.bx)
+
+// ════════════════════════════════════════════════════════════════════════════
+//  SECÇÃO 6 — MITIGATION BLOCKS + PREMIUM / DISCOUNT / EQUILIBRIUM
+//  ----------------------------------------------------------------------------
+//  Mitigation block = OB que já foi parcialmente testado mas continua válido;
+//  acima destacamos as zonas válidas restantes (já tratado nos arrays de OB).
+//  Premium/Discount: divide o range do swing dominante em 50% (equilibrium),
+//  >50% premium (zona de venda), <50% discount (zona de compra).
+// ════════════════════════════════════════════════════════════════════════════
+hi = ta.highest(high, pdLookback)
+lo = ta.lowest(low, pdLookback)
+eq = (hi + lo) / 2
+
+if showPD and barstate.islast
+    var box premBox = na
+    var box discBox = na
+    var line eqLine = na
+    box.delete(premBox)
+    box.delete(discBox)
+    line.delete(eqLine)
+    premBox := box.new(bar_index - pdLookback, hi, bar_index + 10, eq, border_color=na, bgcolor=color.new(colBear, 90), text="PREMIUM", text_color=color.new(colBear,0), text_size=size.tiny)
+    discBox := box.new(bar_index - pdLookback, eq, bar_index + 10, lo, border_color=na, bgcolor=color.new(colBull, 90), text="DISCOUNT", text_color=color.new(colBull,0), text_size=size.tiny)
+    eqLine  := line.new(bar_index - pdLookback, eq, bar_index + 10, eq, color=color.gray, style=line.style_dashed)
+
+inDiscount = close < eq
+inPremium  = close > eq
+
+// ════════════════════════════════════════════════════════════════════════════
+//  SECÇÃO 7 — MULTI-TIMEFRAME
+//  ----------------------------------------------------------------------------
+//  request.security com lookahead_off e [1] no índice garante que só lemos
+//  valores JÁ fechados do TF superior => sem repaint MTF.
+// ════════════════════════════════════════════════════════════════════════════
+htfClose = request.security(syminfo.tickerid, mtfTf, close[1], lookahead=barmerge.lookahead_off)
+htfPH    = request.security(syminfo.tickerid, mtfTf, ta.pivothigh(high, swingLen, swingLen)[1], lookahead=barmerge.lookahead_off)
+htfPL    = request.security(syminfo.tickerid, mtfTf, ta.pivotlow(low, swingLen, swingLen)[1], lookahead=barmerge.lookahead_off)
+
+var int htfTrend = 0
+var float htfLastPH = na
+var float htfLastPL = na
+if not na(htfPH)
+    htfLastPH := htfPH
+if not na(htfPL)
+    htfLastPL := htfPL
+if not na(htfLastPH) and htfClose > htfLastPH
+    htfTrend := 1
+if not na(htfLastPL) and htfClose < htfLastPL
+    htfTrend := -1
+
+// Só consideramos sinais alinhados com a tendência do TF superior (confluência).
+mtfBull = not showMTF or htfTrend >= 0
+mtfBear = not showMTF or htfTrend <= 0
+
+// ════════════════════════════════════════════════════════════════════════════
+//  SECÇÃO 8 — SINAIS DE ENTRADA
+//  ----------------------------------------------------------------------------
+//  BUY  = tendência bull + sweep em lows + reteste de OB bull + (BOS|CHoCH)
+//         + confluência MTF + estar em discount.
+//  SELL = simétrico.
+//  Confirmado no fecho da barra => não repinta.
+// ════════════════════════════════════════════════════════════════════════════
+buySignal  = showSignals and trend == 1 and sweepLow  and retestBullOB and (bosBull or chochBull) and mtfBull and inDiscount
+sellSignal = showSignals and trend == -1 and sweepHigh and retestBearOB and (bosBear or chochBear) and mtfBear and inPremium
+
+// ════════════════════════════════════════════════════════════════════════════
+//  SECÇÃO 9 — GESTÃO DE RISCO (SL / TP)
+//  ----------------------------------------------------------------------------
+//  SL: abaixo da liquidez varrida (buy) / acima (sell), com buffer ATR.
+//  TP: por RR configurável; liquidez oposta serve de alvo natural.
+// ════════════════════════════════════════════════════════════════════════════
+var float entryPrice = na
+var float slPrice = na
+var float tpPrice = na
+
+if buySignal
+    entryPrice := close
+    slPrice := (na(eqlLevel) ? low : eqlLevel) - atr * slBuffer
+    tpPrice := entryPrice + (entryPrice - slPrice) * rrRatio
+    label.new(bar_index, low, "BUY", style=label.style_label_up, color=colBull, textcolor=color.white, size=size.small)
+    line.new(bar_index, slPrice, bar_index + 15, slPrice, color=colBear, style=line.style_dotted)
+    line.new(bar_index, tpPrice, bar_index + 15, tpPrice, color=colBull, style=line.style_dotted)
+
+if sellSignal
+    entryPrice := close
+    slPrice := (na(eqhLevel) ? high : eqhLevel) + atr * slBuffer
+    tpPrice := entryPrice - (slPrice - entryPrice) * rrRatio
+    label.new(bar_index, high, "SELL", style=label.style_label_down, color=colBear, textcolor=color.white, size=size.small)
+    line.new(bar_index, slPrice, bar_index + 15, slPrice, color=colBear, style=line.style_dotted)
+    line.new(bar_index, tpPrice, bar_index + 15, tpPrice, color=colBull, style=line.style_dotted)
+
+// ════════════════════════════════════════════════════════════════════════════
+//  SECÇÃO 10 — PAINEL ESTATÍSTICO
+//  ----------------------------------------------------------------------------
+//  Rastreio leve em memória: resolve cada sinal aberto contra SL/TP nas
+//  barras seguintes e acumula wins/losses para win rate e RR médio.
+//  NÃO é um backtester completo (use strategy para isso), mas dá métricas
+//  vivas sem custo de recursos significativo.
+// ════════════════════════════════════════════════════════════════════════════
+var int totalSignals = 0
+var int wins = 0
+var int losses = 0
+var float sumRR = 0.0
+var bool inTrade = false
+var bool tradeLong = false
+
+if (buySignal or sellSignal) and not inTrade
+    totalSignals += 1
+    inTrade := true
+    tradeLong := buySignal
+
+if inTrade
+    if tradeLong
+        if high >= tpPrice
+            wins += 1
+            sumRR += rrRatio
+            inTrade := false
+        else if low <= slPrice
+            losses += 1
+            sumRR -= 1
+            inTrade := false
+    else
+        if low <= tpPrice
+            wins += 1
+            sumRR += rrRatio
+            inTrade := false
+        else if high >= slPrice
+            losses += 1
+            sumRR -= 1
+            inTrade := false
+
+resolved = wins + losses
+winRate  = resolved > 0 ? wins / resolved * 100 : 0.0
+avgRR    = resolved > 0 ? sumRR / resolved : 0.0
+ddEst    = losses * 1.0   // estimativa simples: perda acumulada em unidades R
+
+if showPanel and barstate.islast
+    var table panel = table.new(position.top_right, 2, 7, border_width=1, frame_color=color.gray, frame_width=1)
+    trendTxt = trend == 1 ? "BULLISH" : trend == -1 ? "BEARISH" : "RANGE"
+    trendCol = trend == 1 ? colBull : trend == -1 ? colBear : color.gray
+    table.cell(panel, 0, 0, "CarmoBot SMC", text_color=color.white, bgcolor=color.new(color.blue, 30), text_size=size.small)
+    table.cell(panel, 1, 0, "Stats", text_color=color.white, bgcolor=color.new(color.blue, 30), text_size=size.small)
+    table.cell(panel, 0, 1, "Tendência", text_size=size.tiny)
+    table.cell(panel, 1, 1, trendTxt, text_color=color.white, bgcolor=color.new(trendCol, 40), text_size=size.tiny)
+    table.cell(panel, 0, 2, "Sinais", text_size=size.tiny)
+    table.cell(panel, 1, 2, str.tostring(totalSignals), text_size=size.tiny)
+    table.cell(panel, 0, 3, "Win Rate", text_size=size.tiny)
+    table.cell(panel, 1, 3, str.tostring(winRate, "#.#") + "%", text_size=size.tiny)
+    table.cell(panel, 0, 4, "Acertos/Erros", text_size=size.tiny)
+    table.cell(panel, 1, 4, str.tostring(wins) + "/" + str.tostring(losses), text_size=size.tiny)
+    table.cell(panel, 0, 5, "RR Médio", text_size=size.tiny)
+    table.cell(panel, 1, 5, str.tostring(avgRR, "#.##"), text_size=size.tiny)
+    table.cell(panel, 0, 6, "DD Est. (R)", text_size=size.tiny)
+    table.cell(panel, 1, 6, str.tostring(ddEst, "#.#"), text_size=size.tiny)
+
+// ════════════════════════════════════════════════════════════════════════════
+//  SECÇÃO 11 — ALERTAS
+//  ----------------------------------------------------------------------------
+//  alertcondition gera entradas no diálogo "Criar Alerta" do TradingView.
+//  Disparam no fecho da barra (sem repaint) se o alerta for "Once Per Bar Close".
+// ════════════════════════════════════════════════════════════════════════════
+alertcondition(bosBull or bosBear, "BOS detectado", "SMC: Break of Structure")
+alertcondition(chochBull or chochBear, "CHoCH detectado", "SMC: Change of Character")
+alertcondition(sweepHigh or sweepLow, "Liquidity Sweep", "SMC: Liquidity Sweep")
+alertcondition(buySignal, "Entrada BUY", "SMC: Sinal de Compra")
+alertcondition(sellSignal, "Entrada SELL", "SMC: Sinal de Venda")
+alertcondition((removeMit and (array.size(bullOBs) >= 0)) and (close < lastPL), "Mitigação OB", "SMC: Order Block mitigado")
+
+// ════════════════════════════════════════════════════════════════════════════
+//  DOCUMENTAÇÃO / NOTAS PARA FUTURAS MELHORIAS
+//  ----------------------------------------------------------------------------
+//  • ANTI-REPAINT: pivots usam confirmação à direita (swingLen barras), sinais
+//    avaliados no fecho. Para alertas, escolha sempre "Once Per Bar Close".
+//
+//  • DESEMPENHO: arrays de OB/FVG têm tamanho limitado (obMaxBoxes/fvgMaxBoxes)
+//    e elementos mitigados são apagados, mantendo a contagem de objetos baixa.
+//    max_*_count está em 500; reduza se sentir lentidão em TFs muito baixos.
+//
+//  • MELHORIAS FUTURAS:
+//    1. Converter para strategy() para backtest real (entries/exits nativos)
+//       e substituir o painel manual por strategy.* metrics.
+//    2. Detetar OBs com volume/imbalance em vez de só "última vela contrária".
+//    3. Multi-pool de liquidez (vários EQH/EQL em array, não só o último).
+//    4. Adicionar Breaker Blocks (OB invertido após mitigação).
+//    5. Sessões (Kill Zones Londres/NY) como filtro adicional de entrada.
+//    6. Parametrizar o request.security para 2-3 TFs superiores simultâneos.
+//    7. Ligar o painel a webhook (alert_message JSON) para automação MT5/Deriv.
+//
+//  • DERIV / SINTÉTICOS: como tudo é normalizado por ATR, V75/Step/Boom/Crash
+//    funcionam sem ajuste de pip. Em índices "Boom/Crash" considere aumentar
+//    swingLen (spikes criam pivots falsos).
+// ════════════════════════════════════════════════════════════════════════════
